@@ -40,7 +40,7 @@ object DiscordApi {
             .put(command("cerrar-ticket", "Cierra el canal de soporte actual"))
             .put(command("anunciar", "Publica un anuncio en este canal", true).put("options",
                 JSONArray().put(JSONObject().put("type", 3).put("name", "mensaje")
-                    .put("description", "Texto del anuncio").put("required", true).put("max_length", 1800)))
+                    .put("description", "Texto del anuncio").put("required", true).put("max_length", 1800))))
         val result = request("PUT", "/applications/$botId/commands", token, commands)
         result.optJSONArray("items")?.length() ?: 0
     }
@@ -63,7 +63,7 @@ object DiscordApi {
             .put(JSONObject().put("id", botId).put("type", 1).put("allow", privateAccess).put("deny", "0"))
         val result = request("POST", "/guilds/$guildId/channels", token,
             JSONObject().put("name", "ticket-$safeName").put("type", 0)
-                .put("topic", "Ticket de soporte privado de AuraCine")
+                .put("topic", "AuraCine ticket owner:$userId")
                 .put("permission_overwrites", overwrites))
         val ticket = CreatedTicket(result.getString("id"), result.getString("name"))
         runCatching {
@@ -74,10 +74,12 @@ object DiscordApi {
         ticket
     }
 
-    suspend fun closeTicket(token: String, channelId: String) = withContext(Dispatchers.IO) {
+    suspend fun closeTicket(token: String, channelId: String, userId: String, canManage: Boolean) = withContext(Dispatchers.IO) {
         require(channelId.matches(Regex("\\d{15,22}"))) { "No se pudo identificar este canal." }
         val channel = request("GET", "/channels/$channelId", token)
         require(channel.optString("name").startsWith("ticket-")) { "Solo funciona dentro de un canal ticket-..." }
+        val owner = channel.optString("topic").substringAfter("ticket owner:", "")
+        require(canManage || (owner.isNotBlank() && owner == userId)) { "Solo quien abrió el ticket o un moderador puede cerrarlo." }
         request("DELETE", "/channels/$channelId", token)
     }
 
@@ -186,8 +188,10 @@ class DiscordCommandHandler(private val token: String) {
                         "✅ Ticket creado: <#${ticket.id}>"
                     }
                     "cerrar-ticket" -> {
+                        val permissions = member?.optString("permissions")?.toBigIntegerOrNull() ?: java.math.BigInteger.ZERO
+                        val moderator = permissions.testBit(4) || permissions.testBit(5)
                         if (channelId.isBlank()) "No se pudo detectar el canal." else {
-                            DiscordApi.closeTicket(token, channelId)
+                            DiscordApi.closeTicket(token, channelId, userId, moderator)
                             "✅ Ticket cerrado."
                         }
                     }

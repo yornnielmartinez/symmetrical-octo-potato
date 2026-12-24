@@ -99,7 +99,7 @@ class MainActivity : ComponentActivity() {
             busy = true; message = "Registrando comandos…"
             scope.launch {
                 runCatching { DiscordApi.registerCommands(store.token, store.botId) }
-                    .onSuccess { commandCount = it; message = "$" + "it comandos registrados en Discord."; Bot.log("COMANDOS", "$" + "it comandos registrados desde el panel") }
+                    .onSuccess { commandCount = it; message = "$it comandos registrados en Discord."; Bot.log("COMANDOS", "$it comandos registrados desde el panel") }
                     .onFailure { message = it.message ?: "No se pudieron registrar los comandos." }
                 busy = false
             }
