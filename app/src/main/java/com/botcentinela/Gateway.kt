@@ -4,11 +4,12 @@ import kotlinx.coroutines.*
 import okhttp3.*
 import org.json.JSONObject
 
-/** Gateway v10. Todo el estado se modifica en un único hilo lógico. */
+/** Discord Gateway v10: heartbeat, reconnection, commands and server presence. */
 class Gateway(private val token: String, private val onFatal: () -> Unit) {
     @OptIn(ExperimentalCoroutinesApi::class)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val client = OkHttpClient()
+    private val commands = DiscordCommandHandler(token)
     private var socket: WebSocket? = null
     private var heartbeat: Job? = null
     private var retry: Job? = null
@@ -18,17 +19,21 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
     private var attempt = 0
     private var acked = true
     private var sentAt = 0L
+    private val guildIds = mutableSetOf<String>()
 
     fun start() { scope.launch { open() } }
     fun reconnect() { scope.launch { attempt = 0; drop("Reconexión solicitada") } }
-    fun stop() { socket?.close(1000, null); scope.cancel() }
+    fun stop() { commands.stop(); socket?.close(1000, null); scope.cancel() }
 
     private fun open() {
         Bot.state.value = Bot.state.value.copy(status = Status.CONNECTING)
         val base = if (session != null) resumeUrl!! else "wss://gateway.discord.gg"
         socket = client.newWebSocket(Request.Builder().url("$base/?v=10&encoding=json").build(), object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
-                scope.launch { if (webSocket === socket) handle(JSONObject(text)) }
+                scope.launch {
+                    if (webSocket === socket) runCatching { handle(JSONObject(text)) }
+                        .onFailure { Bot.log("ERROR", "Evento Gateway: ${it.message}") }
+                }
             }
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
                 scope.launch { if (webSocket === socket) closed(code) }
@@ -43,7 +48,7 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
         if (code == 4004 || code in 4010..4014) {
             val why = when (code) {
                 4004 -> "Token rechazado"
-                4014 -> "Activa los intents privilegiados en el Developer Portal"
+                4014 -> "Discord rechazó los intents. Revisa Developer Portal."
                 else -> "Discord cerró la conexión ($code)"
             }
             Bot.log("ERROR", why)
@@ -51,7 +56,7 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
             Bot.state.value = BotState(error = why)
             onFatal()
         } else {
-            if (code == 4007 || code == 4009) session = null
+            if (code == 4007 || code == 4009) { session = null; seq = null }
             drop("Cierre $code")
         }
     }
@@ -68,7 +73,6 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
     private fun send(op: Int, data: Any?) {
         socket?.send(JSONObject().put("op", op).put("d", data ?: JSONObject.NULL).toString())
     }
-
     private fun beat() { acked = false; sentAt = System.currentTimeMillis(); send(1, seq) }
 
     private fun handle(p: JSONObject) {
@@ -88,7 +92,7 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
                 val id = session
                 if (id != null) send(6, JSONObject().put("token", token).put("session_id", id).put("seq", seq))
                 else send(2, JSONObject().put("token", token).put("intents", 1)
-                    .put("properties", JSONObject().put("os", "android").put("browser", "centinela").put("device", "centinela")))
+                    .put("properties", JSONObject().put("os", "android").put("browser", "centinela-tv").put("device", "centinela-tv")))
             }
             11 -> { acked = true; Bot.state.value = Bot.state.value.copy(ping = System.currentTimeMillis() - sentAt) }
             1 -> beat()
@@ -102,12 +106,25 @@ class Gateway(private val token: String, private val onFatal: () -> Unit) {
         val s = Bot.state.value
         when (type) {
             "READY" -> {
-                session = d!!.getString("session_id")
+                val user = d!!.getJSONObject("user")
+                val botId = user.getString("id")
+                session = d.getString("session_id")
                 resumeUrl = d.getString("resume_gateway_url")
-                online(s.copy(name = d.getJSONObject("user").getString("username"), guilds = d.getJSONArray("guilds").length()))
+                val guilds = d.getJSONArray("guilds")
+                guildIds.clear()
+                for (index in 0 until guilds.length()) guilds.optJSONObject(index)?.optString("id")?.let { guildIds.add(it) }
+                online(s.copy(name = user.getString("username"), botId = botId, guilds = guildIds.size))
+                commands.register(botId)
             }
             "RESUMED" -> online(s)
-            "GUILD_DELETE" -> if (d?.optBoolean("unavailable") == false) Bot.state.value = s.copy(guilds = maxOf(0, s.guilds - 1))
+            "GUILD_CREATE" -> d?.optString("id")?.takeIf { it.isNotBlank() }?.let {
+                guildIds.add(it); Bot.state.value = s.copy(guilds = guildIds.size)
+            }
+            "GUILD_DELETE" -> if (d?.optBoolean("unavailable") == false) {
+                d.optString("id").let { guildIds.remove(it) }
+                Bot.state.value = s.copy(guilds = guildIds.size)
+            }
+            "INTERACTION_CREATE" -> if (d != null) commands.handle(d, s.botId)
         }
     }
 
