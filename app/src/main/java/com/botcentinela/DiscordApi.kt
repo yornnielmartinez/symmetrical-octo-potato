@@ -120,7 +120,7 @@ object DiscordApi {
             "DELETE" -> builder.delete(requestBody)
             else -> error("Método HTTP no admitido")
         }
-        client.newCall(builder.build()).execute().use { response ->
+        return client.newCall(builder.build()).execute().use { response ->
             val text = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
                 val detail = runCatching { JSONObject(text).optString("message") }.getOrDefault("")
